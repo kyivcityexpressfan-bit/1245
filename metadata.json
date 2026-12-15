@@ -1,0 +1,6 @@
+{
+  "name": "цілі",
+  "description": "Інтерактивна мапа потенційних цілей для атак з фільтрацією за часом, актуальністю та ШІ-аналізом повідомлень.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
