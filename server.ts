@@ -8,6 +8,12 @@ import {
   mergeTargetsIntoRegistry,
   runAutomatedIntelligenceScan,
   syncFromGitHubRepository,
+  listGitHubDataFiles,
+  downloadGitHubRawFile,
+  fetchGitHubRepoArchive,
+  buildTargetsGeoJson,
+  buildPowerGridGeoJson,
+  buildProjectZipArchive,
 } from './server/engine.ts';
 
 async function startServer() {
@@ -87,23 +93,27 @@ async function startServer() {
     }
   });
 
-  // 5. GitHub Repository Sync Engine
+  // 5. GitHub Repository Sync Engine (supports full GitHub URLs or owner/repo)
   app.post('/api/engine/github-sync', async (req, res) => {
     try {
-      const { owner, repo, branch = 'main', filePath = 'data/targets.geojson' } = req.body as {
+      const { url, owner, repo, branch = 'main', filePath = 'data/targets.geojson' } = req.body as {
+        url?: string;
         owner?: string;
         repo?: string;
         branch?: string;
         filePath?: string;
       };
 
-      if (!owner || !repo) {
-        return res.status(400).json({ error: 'Вкажіть owner та repo GitHub-репозиторію.' });
+      if (!url && (!owner || !repo)) {
+        return res.status(400).json({
+          error: 'Вкажіть посилання на GitHub або owner та repo репозиторію.',
+        });
       }
 
       const result = await syncFromGitHubRepository({
-        owner: owner.trim(),
-        repo: repo.trim(),
+        url: url?.trim(),
+        owner: (owner || '').trim(),
+        repo: (repo || '').trim(),
         branch: branch.trim() || 'main',
         filePath: filePath.trim() || 'data/targets.geojson',
         lastSyncedAt: null,
@@ -116,42 +126,86 @@ async function startServer() {
     }
   });
 
+  // 5b. List GeoJSON / JSON files inside a public GitHub repository
+  app.get('/api/engine/github-files', async (req, res) => {
+    try {
+      const url = typeof req.query.url === 'string' ? req.query.url : undefined;
+      const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
+      const repo = typeof req.query.repo === 'string' ? req.query.repo : undefined;
+      const branch = typeof req.query.branch === 'string' ? req.query.branch : undefined;
+      const result = await listGitHubDataFiles({ url, owner, repo, branch });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to list GitHub files.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // 5c. Download a single raw GeoJSON / JSON file directly from GitHub
+  app.get('/api/engine/github-raw', async (req, res) => {
+    try {
+      const url = typeof req.query.url === 'string' ? req.query.url : undefined;
+      const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
+      const repo = typeof req.query.repo === 'string' ? req.query.repo : undefined;
+      const branch = typeof req.query.branch === 'string' ? req.query.branch : undefined;
+      const filePath = typeof req.query.filePath === 'string' ? req.query.filePath : undefined;
+
+      const file = await downloadGitHubRawFile({ url, owner, repo, branch, filePath });
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
+      res.send(file.content);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'GitHub raw download failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // 5d. Download entire public GitHub repository as .zip archive
+  app.get('/api/engine/github-repo-zip', async (req, res) => {
+    try {
+      const url = typeof req.query.url === 'string' ? req.query.url : undefined;
+      const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
+      const repo = typeof req.query.repo === 'string' ? req.query.repo : undefined;
+      const branch = typeof req.query.branch === 'string' ? req.query.branch : undefined;
+
+      const archive = await fetchGitHubRepoArchive({ url, owner, repo, branch });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${archive.filename}"`);
+      res.send(archive.buffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'GitHub archive download failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
   // 6. Export GeoJSON FeatureCollection for GitHub commits (strictly zero source fields)
   app.get('/api/engine/export.geojson', (_req, res) => {
-    const state = loadRegistry();
-    const fc = {
-      type: 'FeatureCollection',
-      metadata: {
-        application: 'цілі',
-        version: state.version,
-        generatedAt: new Date().toISOString(),
-      },
-      features: state.targets.map((t) => ({
-        type: 'Feature',
-        geometry: {
-          type: 'Point',
-          coordinates: [t.lng, t.lat],
-        },
-        properties: {
-          id: t.id,
-          title: t.title,
-          region: t.region,
-          settlement: t.settlement,
-          category: t.category,
-          relevance: t.relevance,
-          relevanceScore: t.relevanceScore,
-          detectedAt: t.detectedAt,
-          updatedAt: t.updatedAt,
-          assessment: t.assessment,
-          threatTypes: t.threatTypes,
-          commitSha: t.commitSha,
-          status: t.status,
-        },
-      })),
-    };
+    const fc = buildTargetsGeoJson();
     res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="targets.geojson"');
     res.send(JSON.stringify(fc, null, 2));
+  });
+
+  // 6b. Export Power Transmission Grid (330/750 kV lines & substations) GeoJSON
+  app.get('/api/engine/power-grid.geojson', (_req, res) => {
+    const fc = buildPowerGridGeoJson();
+    res.setHeader('Content-Type', 'application/geo+json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="power-grid.geojson"');
+    res.send(JSON.stringify(fc, null, 2));
+  });
+
+  // 7. Download complete GitHub-ready repository bundle (.zip)
+  app.get('/api/engine/download-project.zip', (_req, res) => {
+    try {
+      const zipBuffer = buildProjectZipArchive();
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="tsili-github-project.zip"');
+      res.send(zipBuffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to build project archive.',
+      });
+    }
   });
 
   // Vite middleware in development, static dist in production

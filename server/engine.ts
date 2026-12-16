@@ -11,6 +11,8 @@ import {
   TargetCategory,
 } from '../src/types/targets.ts';
 import { INITIAL_TARGETS, INITIAL_COMMITS } from '../src/data/initialTargets.ts';
+import { POWER_GRID_NODES, POWER_TRANSMISSION_LINES } from '../src/data/powerGrid.ts';
+import { createZipBuffer, ZipEntryInput } from './zip.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const REGISTRY_FILE = path.join(DATA_DIR, 'targets-registry.json');
@@ -547,30 +549,378 @@ export async function runAutomatedIntelligenceScan() {
   };
 }
 
-export async function syncFromGitHubRepository(config: GitHubSyncConfig) {
-  const safeSeg = /^[a-zA-Z0-9._-]+$/;
-  const safePath = /^[a-zA-Z0-9._/-]+$/;
+const SAFE_GH_SEGMENT = /^[a-zA-Z0-9._-]+$/;
+const SAFE_GH_PATH = /^[a-zA-Z0-9._/-]+$/;
+
+export function parseGitHubReference(input: {
+  url?: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
+  filePath?: string;
+}): GitHubSyncConfig {
+  let owner = (input.owner || '').trim();
+  let repo = (input.repo || '').trim();
+  let branch = (input.branch || 'main').trim() || 'main';
+  let filePath = (input.filePath || 'data/targets.geojson').trim() || 'data/targets.geojson';
+
+  const rawInput = (input.url || '').trim();
+  if (rawInput) {
+    if (/^https?:\/\//i.test(rawInput)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(rawInput);
+      } catch {
+        throw new Error('Некоректне посилання GitHub.');
+      }
+      const host = parsed.hostname.toLowerCase();
+      const parts = parsed.pathname.split('/').filter(Boolean);
+
+      if (host === 'raw.githubusercontent.com' && parts.length >= 4) {
+        owner = parts[0];
+        repo = parts[1];
+        branch = parts[2];
+        filePath = parts.slice(3).join('/');
+      } else if ((host === 'github.com' || host === 'www.github.com') && parts.length >= 2) {
+        owner = parts[0];
+        repo = parts[1].replace(/\.git$/i, '');
+        if ((parts[2] === 'blob' || parts[2] === 'raw' || parts[2] === 'tree') && parts.length >= 4) {
+          branch = parts[3];
+          if (parts.length > 4) {
+            filePath = parts.slice(4).join('/');
+          }
+        }
+      } else {
+        throw new Error('Підтримуються лише посилання github.com або raw.githubusercontent.com.');
+      }
+    } else if (rawInput.includes('/')) {
+      const parts = rawInput.split('/').filter(Boolean);
+      if (parts.length >= 2) {
+        owner = parts[0];
+        repo = parts[1].replace(/\.git$/i, '');
+        if (parts.length >= 3 && !filePath) {
+          filePath = parts.slice(2).join('/');
+        }
+      }
+    }
+  }
+
+  repo = repo.replace(/\.git$/i, '');
+  filePath = filePath.replace(/^\/+/, '');
+
   if (
-    !safeSeg.test(config.owner) ||
-    !safeSeg.test(config.repo) ||
-    !safeSeg.test(config.branch) ||
-    !safePath.test(config.filePath) ||
-    config.filePath.includes('..')
+    !SAFE_GH_SEGMENT.test(owner) ||
+    !SAFE_GH_SEGMENT.test(repo) ||
+    !SAFE_GH_SEGMENT.test(branch) ||
+    (filePath && (!SAFE_GH_PATH.test(filePath) || filePath.includes('..')))
   ) {
     throw new Error('Некоректні параметри GitHub-репозиторію.');
   }
 
-  const rawUrl = `https://raw.githubusercontent.com/${config.owner}/${config.repo}/${config.branch}/${config.filePath}`;
+  return {
+    owner,
+    repo,
+    branch,
+    filePath: filePath || 'data/targets.geojson',
+    lastSyncedAt: null,
+  };
+}
+
+export async function listGitHubDataFiles(params: {
+  url?: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
+}): Promise<{ owner: string; repo: string; branch: string; files: Array<{ path: string; size: number }> }> {
+  const cfg = parseGitHubReference(params);
+  let targetBranch = cfg.branch || 'main';
+
+  const ghHeaders = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'tsili-map-engine/1.0',
+  };
+
+  // Resolve default branch if caller did not specify or main fails
+  const fetchTree = async (br: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(
+        `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/trees/${br}?recursive=1`,
+        { signal: controller.signal, headers: ghHeaders }
+      );
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let treeRes = await fetchTree(targetBranch);
+  if (treeRes.status === 404) {
+    const repoRes = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}`, {
+      headers: ghHeaders,
+    });
+    if (repoRes.ok) {
+      const repoJson = (await repoRes.json()) as { default_branch?: string };
+      if (repoJson.default_branch && repoJson.default_branch !== targetBranch) {
+        targetBranch = repoJson.default_branch;
+        treeRes = await fetchTree(targetBranch);
+      }
+    }
+  }
+
+  if (!treeRes.ok) {
+    throw new Error(`Не вдалося отримати список файлів з GitHub (${treeRes.status}).`);
+  }
+
+  const treeJson = (await treeRes.json()) as {
+    tree?: Array<{ path: string; type: string; size?: number }>;
+  };
+
+  const files = (treeJson.tree || [])
+    .filter(
+      (item) =>
+        item.type === 'blob' &&
+        /\.(geojson|json)$/i.test(item.path) &&
+        !item.path.includes('package-lock.json') &&
+        !item.path.includes('tsconfig')
+    )
+    .map((item) => ({ path: item.path, size: item.size || 0 }))
+    .slice(0, 60);
+
+  return {
+    owner: cfg.owner,
+    repo: cfg.repo,
+    branch: targetBranch,
+    files,
+  };
+}
+
+export async function downloadGitHubRawFile(params: {
+  url?: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
+  filePath?: string;
+}): Promise<{ filename: string; contentType: string; content: string }> {
+  const cfg = parseGitHubReference(params);
+  const rawUrl = `https://raw.githubusercontent.com/${cfg.owner}/${cfg.repo}/${cfg.branch}/${cfg.filePath}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let text = '';
+  try {
+    const res = await fetch(rawUrl, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json, text/plain, */*', 'User-Agent': 'tsili-map-engine/1.0' },
+    });
+    if (!res.ok) {
+      throw new Error(`GitHub повернув статус ${res.status} для файлу ${cfg.filePath}`);
+    }
+    text = await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const filename = path.basename(cfg.filePath) || 'targets.geojson';
+  const isGeo = /\.geojson$/i.test(filename);
+  const isJson = /\.(geojson|json)$/i.test(filename);
+
+  return {
+    filename,
+    contentType: isGeo
+      ? 'application/geo+json; charset=utf-8'
+      : isJson
+        ? 'application/json; charset=utf-8'
+        : 'text/plain; charset=utf-8',
+    content: isJson ? sanitizeText(text) : text,
+  };
+}
+
+export async function fetchGitHubRepoArchive(params: {
+  url?: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
+}): Promise<{ filename: string; buffer: Buffer }> {
+  const cfg = parseGitHubReference(params);
+  let branch = cfg.branch || 'main';
+
+  const tryFetchZip = async (br: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      return await fetch(`https://codeload.github.com/${cfg.owner}/${cfg.repo}/zip/refs/heads/${br}`, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'tsili-map-engine/1.0' },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res = await tryFetchZip(branch);
+  if (res.status === 404) {
+    const meta = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}`, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'tsili-map-engine/1.0' },
+    });
+    if (meta.ok) {
+      const json = (await meta.json()) as { default_branch?: string };
+      if (json.default_branch && json.default_branch !== branch) {
+        branch = json.default_branch;
+        res = await tryFetchZip(branch);
+      }
+    }
+  }
+
+  if (!res.ok) {
+    throw new Error(`Не вдалося завантажити архів із GitHub (${res.status}).`);
+  }
+
+  const arrBuf = await res.arrayBuffer();
+  return {
+    filename: `${cfg.repo}-${branch}.zip`,
+    buffer: Buffer.from(arrBuf),
+  };
+}
+
+export function buildTargetsGeoJson() {
+  const state = loadRegistry();
+  return {
+    type: 'FeatureCollection',
+    metadata: {
+      application: 'цілі',
+      version: state.version,
+      generatedAt: new Date().toISOString(),
+    },
+    features: state.targets.map((t) => ({
+      type: 'Feature',
+      geometry: {
+        type: 'Point',
+        coordinates: [t.lng, t.lat],
+      },
+      properties: {
+        id: t.id,
+        title: t.title,
+        region: t.region,
+        settlement: t.settlement,
+        category: t.category,
+        relevance: t.relevance,
+        relevanceScore: t.relevanceScore,
+        detectedAt: t.detectedAt,
+        updatedAt: t.updatedAt,
+        assessment: t.assessment,
+        threatTypes: t.threatTypes,
+        commitSha: t.commitSha,
+        status: t.status,
+        shahedOverflight: Boolean(t.shahedOverflight),
+        jetShahed: Boolean(t.jetShahed),
+        ...(t.overflightNote ? { overflightNote: t.overflightNote } : {}),
+      },
+    })),
+  };
+}
+
+export function buildPowerGridGeoJson() {
+  const lineFeatures = POWER_TRANSMISSION_LINES.map((line) => ({
+    type: 'Feature',
+    geometry: {
+      type: 'LineString',
+      coordinates: line.coordinates.map(([lat, lng]) => [lng, lat]),
+    },
+    properties: {
+      id: line.id,
+      featureType: 'transmission_line',
+      nameUk: line.nameUk,
+      nameRu: line.nameRu,
+      voltage: line.voltage,
+      status: line.status,
+      statusNoteUk: line.statusNoteUk,
+      statusNoteRu: line.statusNoteRu,
+    },
+  }));
+
+  const nodeFeatures = POWER_GRID_NODES.map((node) => ({
+    type: 'Feature',
+    geometry: {
+      type: 'Point',
+      coordinates: [node.lng, node.lat],
+    },
+    properties: {
+      id: node.id,
+      featureType: 'substation_node',
+      nameUk: node.nameUk,
+      nameRu: node.nameRu,
+      voltage: node.voltage,
+      status: node.status,
+    },
+  }));
+
+  return {
+    type: 'FeatureCollection',
+    metadata: {
+      application: 'цілі — ЛЕП 330/750 кВ',
+      generatedAt: new Date().toISOString(),
+    },
+    features: [...lineFeatures, ...nodeFeatures],
+  };
+}
+
+export function buildProjectZipArchive(): Buffer {
+  const root = process.cwd();
+  const entries: ZipEntryInput[] = [];
+  const excludedDirs = new Set(['node_modules', 'dist', '.git', '.aistudio', 'data']);
+  const excludedFiles = new Set(['.env', '.env.local', '.env.production', 'bun.lock']);
+
+  const walk = (dirPath: string, relBase: string) => {
+    const items = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const item of items) {
+      if (item.isDirectory()) {
+        if (excludedDirs.has(item.name)) continue;
+        walk(path.join(dirPath, item.name), relBase ? `${relBase}/${item.name}` : item.name);
+      } else if (item.isFile()) {
+        if (excludedFiles.has(item.name) || item.name.startsWith('.env.') && item.name !== '.env.example') {
+          continue;
+        }
+        const fullPath = path.join(dirPath, item.name);
+        const relPath = relBase ? `${relBase}/${item.name}` : item.name;
+        entries.push({
+          name: `tsili-map/${relPath}`,
+          data: fs.readFileSync(fullPath),
+        });
+      }
+    }
+  };
+
+  walk(root, '');
+
+  // Add clean, source-free GeoJSON datasets ready for GitHub hosting
+  entries.push({
+    name: 'tsili-map/data/targets.geojson',
+    data: JSON.stringify(buildTargetsGeoJson(), null, 2),
+  });
+  entries.push({
+    name: 'tsili-map/data/power-grid.geojson',
+    data: JSON.stringify(buildPowerGridGeoJson(), null, 2),
+  });
+
+  return createZipBuffer(entries);
+}
+
+export async function syncFromGitHubRepository(
+  config: GitHubSyncConfig & { url?: string }
+) {
+  const resolved = parseGitHubReference(config);
+  const rawUrl = `https://raw.githubusercontent.com/${resolved.owner}/${resolved.repo}/${resolved.branch}/${resolved.filePath}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   let text = '';
   try {
     const res = await fetch(rawUrl, {
       signal: controller.signal,
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'User-Agent': 'tsili-map-engine/1.0' },
     });
     if (!res.ok) {
-      throw new Error(`GitHub повернув статус ${res.status} для ${config.owner}/${config.repo}`);
+      throw new Error(`GitHub повернув статус ${res.status} для ${resolved.owner}/${resolved.repo}`);
     }
     text = await res.text();
   } finally {
@@ -617,6 +967,9 @@ export async function syncFromGitHubRepository(config: GitHubSyncConfig) {
         ? r.threatTypes.map((x) => sanitizeText(String(x)))
         : ['Крилаті ракети', 'Ударні БпЛА'],
       detectedAt: typeof r.detectedAt === 'string' ? r.detectedAt : undefined,
+      shahedOverflight: Boolean(r.shahedOverflight),
+      jetShahed: Boolean(r.jetShahed),
+      overflightNote: typeof r.overflightNote === 'string' ? sanitizeText(r.overflightNote) : undefined,
     }))
     .filter((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng));
 
@@ -624,7 +977,7 @@ export async function syncFromGitHubRepository(config: GitHubSyncConfig) {
   const updatedConfigState: TargetRegistryState = {
     ...current,
     githubConfig: {
-      ...config,
+      ...resolved,
       lastSyncedAt: new Date().toISOString(),
     },
   };
@@ -632,7 +985,7 @@ export async function syncFromGitHubRepository(config: GitHubSyncConfig) {
   return mergeTargetsIntoRegistry(
     updatedConfigState,
     normalized,
-    `Синхронізація GitHub-двигуна (${config.owner}/${config.repo}@${config.branch})`,
+    `Синхронізація GitHub-двигуна (${resolved.owner}/${resolved.repo}@${resolved.branch})`,
     'github-sync'
   );
 }

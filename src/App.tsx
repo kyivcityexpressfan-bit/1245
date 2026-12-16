@@ -13,6 +13,8 @@ import { TargetDetailDrawer } from './components/TargetDetailDrawer';
 import { AiFilterModal } from './components/AiFilterModal';
 import { GithubEngineModal } from './components/GithubEngineModal';
 import { AboutModal } from './components/AboutModal';
+import { PWAInstallControl } from './components/PWAInstallControl';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 const ALL_RELEVANCES: RelevanceLevel[] = ['critical', 'high', 'medium', 'outdated'];
 
@@ -250,6 +252,7 @@ export default function App() {
           >
             {isUk ? 'Про проєкт' : 'О проекте'}
           </button>
+          <PWAInstallControl lang={lang} />
         </nav>
 
         {/* Zone 3: Single primary action */}
@@ -301,6 +304,7 @@ export default function App() {
         >
           {isUk ? 'Про проєкт' : 'О проекте'}
         </button>
+        <PWAInstallControl lang={lang} compact />
       </div>
 
       {/* Main Map Viewport */}
@@ -354,6 +358,8 @@ export default function App() {
           onClose={() => setSelectedTarget(null)}
           lang={lang}
         />
+
+        <OfflineIndicator lang={lang} />
 
         {toast && (
           <div
