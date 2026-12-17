@@ -868,7 +868,7 @@ export function buildPowerGridGeoJson() {
 export function buildProjectZipArchive(): Buffer {
   const root = process.cwd();
   const entries: ZipEntryInput[] = [];
-  const excludedDirs = new Set(['node_modules', 'dist', '.git', '.aistudio', 'data']);
+  const excludedDirs = new Set(['node_modules', 'dist', 'dev-dist', '.git', '.aistudio', 'data']);
   const excludedFiles = new Set(['.env', '.env.local', '.env.production', 'bun.lock']);
 
   const walk = (dirPath: string, relBase: string) => {

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import { Plus, Minus, Compass, LocateFixed, Layers, AlertTriangle, X, Zap } from 'lucide-react';
 import { TargetPoint, RelevanceLevel } from '../types/targets';
 import {
