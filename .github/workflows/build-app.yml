@@ -2,9 +2,6 @@ name: Build and Download App
 
 on:
   push:
-    branches:
-      - main
-      - master
   workflow_dispatch:
 
 jobs:
@@ -20,20 +17,18 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
 
       - name: Build production bundle
         run: npm run build
 
       - name: Prepare downloadable app package
         run: |
-          mkdir -p release-bundle
-          cp -r dist server src public package.json tsconfig.json vite.config.ts index.html server.ts README.md .env.example release-bundle/
           mkdir -p release-bundle/data
-          npx tsx -e "
+          cp -r dist server src public package.json tsconfig.json vite.config.ts index.html server.ts README.md .env.example release-bundle/
+          node --import tsx -e "
             import fs from 'fs';
             import { buildTargetsGeoJson, buildPowerGridGeoJson } from './server/engine.ts';
             fs.writeFileSync('release-bundle/data/targets.geojson', JSON.stringify(buildTargetsGeoJson(), null, 2));
@@ -42,22 +37,22 @@ jobs:
 
           cat << 'EOF' > release-bundle/start-windows.bat
           @echo off
-          if not exist node_modules call npm install
+          if not exist node_modules call npm install --no-audit --no-fund
           set NODE_ENV=production
           echo Opening http://localhost:3000 ...
           start "" http://localhost:3000
-          npx tsx server.ts
+          npx --yes tsx server.ts
           EOF
 
           cat << 'EOF' > release-bundle/start-mac-linux.sh
           #!/usr/bin/env bash
           set -e
           if [ ! -d node_modules ]; then
-            npm install
+            npm install --no-audit --no-fund
           fi
           export NODE_ENV=production
           echo "Starting tsili on http://localhost:3000"
-          npx tsx server.ts
+          npx --yes tsx server.ts
           EOF
           chmod +x release-bundle/start-mac-linux.sh
 
