@@ -19,7 +19,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build production bundle
         run: npm run build
@@ -27,7 +27,7 @@ jobs:
       - name: Prepare downloadable app package
         run: |
           mkdir -p release-bundle/data
-          cp -r dist server src public package.json tsconfig.json vite.config.ts index.html server.ts README.md .env.example release-bundle/
+          cp -r dist server src public package.json tsconfig.json vite.config.ts index.html server.ts README.md .env.example .npmrc release-bundle/
           node --import tsx -e "
             import fs from 'fs';
             import { buildTargetsGeoJson, buildPowerGridGeoJson } from './server/engine.ts';
@@ -37,7 +37,7 @@ jobs:
 
           cat << 'EOF' > release-bundle/start-windows.bat
           @echo off
-          if not exist node_modules call npm install --no-audit --no-fund
+          if not exist node_modules call npm install --legacy-peer-deps --no-audit --no-fund
           set NODE_ENV=production
           echo Opening http://localhost:3000 ...
           start "" http://localhost:3000
@@ -48,7 +48,7 @@ jobs:
           #!/usr/bin/env bash
           set -e
           if [ ! -d node_modules ]; then
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
           export NODE_ENV=production
           echo "Starting tsili on http://localhost:3000"
